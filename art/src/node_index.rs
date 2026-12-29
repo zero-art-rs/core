@@ -4,6 +4,10 @@ use crate::errors::ArtError;
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
+/// Deepest node a `NodeIndex` can address: an `Index` is a `u64`, so paths and coordinate levels
+/// beyond 63 cannot be represented (and must never be walked, as they come from the network).
+pub const MAX_INDEX_DEPTH: usize = 63;
+
 /// Possible identifier of a child node in binary tree.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize, Serialize, Hash)]
 pub enum Direction {
@@ -82,6 +86,11 @@ impl NodeIndex {
     }
 
     pub fn get_index_from_path(path: &[Direction]) -> Result<u64, ArtError> {
+        if path.len() > MAX_INDEX_DEPTH {
+            error!("Failed to convert a path of length {} to an index", path.len());
+            return Err(ArtError::InvalidInput);
+        }
+
         let mut index = 1u64;
         for direction in path {
             match direction {
@@ -169,7 +178,9 @@ impl NodeIndex {
 
     /// Computes the path to the node starting from the root.
     fn get_path_from_coordinate(level: u64, position: u64) -> Result<Vec<Direction>, ArtError> {
-        if position >= (2 << level) {
+        // Check the level before shifting: an unchecked shift wraps in release builds, and the
+        // loop below would then run (and allocate) `level` times.
+        if level > MAX_INDEX_DEPTH as u64 || position >= (1u64 << level) {
             error!(
                 "Failed to convert coordinate (l: {level}, p: {position}), as the provided position is to big"
             );
@@ -210,6 +221,11 @@ impl NodeIndex {
     }
 
     fn get_coordinate_from_path(path: &Vec<Direction>) -> Result<(u64, u64), ArtError> {
+        if path.len() > MAX_INDEX_DEPTH {
+            error!("Failed to convert a path of length {} to a coordinate", path.len());
+            return Err(ArtError::InvalidInput);
+        }
+
         if path.is_empty() {
             return Ok((0, 0));
         }
@@ -265,6 +281,34 @@ mod tests {
     use ark_std::rand::prelude::StdRng;
     use cortado::{CortadoAffine, Fr};
     use std::ops::Mul;
+
+    #[test]
+    fn coordinate_with_huge_level_is_rejected_fast() {
+        let start = std::time::Instant::now();
+        assert!(NodeIndex::Coordinate((1u64 << 40) + 62, 0).get_path().is_err());
+        assert!(NodeIndex::Coordinate(64, 0).get_path().is_err());
+        assert!(NodeIndex::Coordinate((1u64 << 40) + 62, 0).get_index().is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn coordinate_bounds_are_exact() {
+        // only positions 0 and 1 exist on level 1
+        assert!(NodeIndex::Coordinate(1, 2).get_path().is_err());
+        assert_eq!(NodeIndex::Coordinate(1, 1).get_path().unwrap(), vec![Direction::Right]);
+        let deepest = NodeIndex::Coordinate(63, (1u64 << 63) - 1).get_path().unwrap();
+        assert_eq!(deepest, vec![Direction::Right; 63]);
+    }
+
+    #[test]
+    fn overlong_paths_are_rejected() {
+        assert!(NodeIndex::Direction(vec![Direction::Left; 64]).get_index().is_err());
+        assert!(NodeIndex::Direction(vec![Direction::Left; 64]).get_coordinate().is_err());
+        assert_eq!(
+            NodeIndex::Direction(vec![Direction::Left; 63]).get_index().unwrap(),
+            1u64 << 63
+        );
+    }
 
     #[test]
     fn test_path_to_index_conversion() {
